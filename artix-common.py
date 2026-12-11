@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import stat
+import subprocess
 import sys
 import tempfile
 from typing import Optional
@@ -53,6 +54,7 @@ class ArtixInstaller(T2ArchInstaller):
         "greetd": {"openrc", "dinit", "runit"},
         "grub-btrfs": {"openrc", "dinit", "runit", "s6"},
         "iwd": {"openrc", "dinit", "runit", "s6"},
+        "lightdm": {"openrc", "dinit", "runit", "s6"},
         "libvirt": {"openrc", "dinit", "runit", "s6"},
         "lvm2": {"openrc", "dinit", "runit", "s6"},
         "mpd": {"openrc", "dinit", "runit", "s6"},
@@ -61,6 +63,7 @@ class ArtixInstaller(T2ArchInstaller):
         "pipewire-pulse": {"openrc", "dinit"},
         "power-profiles-daemon": {"openrc", "dinit", "runit", "s6"},
         "sddm": {"openrc", "dinit", "runit", "s6"},
+        "tailscale": {"openrc", "dinit", "runit", "s6"},
         "thermald": {"openrc", "dinit", "runit", "s6"},
         "wireplumber": {"openrc", "dinit"},
     }
@@ -352,6 +355,8 @@ exit 0
         if "sl-desktop-utils" in unqualified_packages:
             add("greetd")
             add(self._service_package("greetd"))
+        if "sl-taildrop-integration" in unqualified_packages:
+            add(self._service_package("tailscale"))
 
         for package in packages:
             add(self._service_package(package.split("/", 1)[-1]))
@@ -749,36 +754,88 @@ exit 0
                 console.write(f"[WARN] Artix Snapper scheduling step failed: {command}")
 
     async def build_initramfs(self) -> None:
-        """Build Artix initramfs images without UKI output."""
+        """Build the Artix initramfs and a Unified Kernel Image on UEFI."""
         console = self.query_one("#console", RichLog)
-        preset = (
-            "/etc/mkinitcpio.d/linux-t2.preset"
-            if self.INCLUDE_T2
-            else "/etc/mkinitcpio.d/linux.preset"
-        )
-
-        if self.use_lvm:
-            if not await self.run_in_chroot(
-                r"sed -i '/^HOOKS=/ {/lvm2/! s/\bblock\b/block lvm2/ }' /etc/mkinitcpio.conf"
-            ):
-                console.write("[ERROR] Failed to add the lvm2 mkinitcpio hook.")
-                return
-
-        disable_uki = (
-            f"test -f {shlex.quote(preset)} && "
-            f"sed -i -E 's~^([[:space:]]*)(default_uki|fallback_uki)=~\\1#\\2=~' {shlex.quote(preset)}"
-        )
-        if not await self.run_in_chroot(disable_uki):
-            console.write("[ERROR] Failed to disable optional UKI generation.")
+        kernel = "linux-t2" if self.INCLUDE_T2 else "linux"
+        preset = f"/etc/mkinitcpio.d/{kernel}.preset"
+        uki = f"/boot/efi/EFI/Linux/artix-{kernel}.efi"
+        if not await self.run_in_chroot(f"test -f {preset}"):
+            console.write(f"[ERROR] Missing mkinitcpio preset: {preset}")
             return
 
-        console.write("Building initramfs (This might take a while)...")
-        if await self.run_in_chroot("mkinitcpio -P", timeout=600):
-            console.write("Initramfs built successfully!")
-            self.query_one("#left_panel").focus()
-            self.query_one(TabbedContent).active = "boot_tab"
+        if self.use_lvm:
+            config = "/etc/mkinitcpio.conf"
+            hook = r"sed -i -E '/^[[:space:]]*HOOKS=/ { /[[:space:](]lvm2([[:space:])])/! s/\bblock\b/block lvm2/; }' "
+            verify_hook = r"grep -Eq '^[[:space:]]*HOOKS=[^#]*[[:space:](]block[[:space:]]+[^#]*\blvm2([[:space:])])' "
+            if not await self.run_in_chroot(hook + config + " && " + verify_hook + config):
+                console.write("[ERROR] The mkinitcpio HOOKS list needs lvm2 after block.")
+                return
+
+        if self.uefi:
+            if not await self.run_in_chroot("mountpoint -q /boot/efi"):
+                console.write("[ERROR] Mount the EFI system partition at /boot/efi before building the UKI.")
+                return
+            try:
+                root = self.mounted_device(self._get_target_root())
+                uuid = subprocess.check_output(["blkid", "-s", "UUID", "-o", "value", root], text=True).strip()
+                if not uuid:
+                    raise ValueError("missing filesystem UUID")
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                console.write(f"[ERROR] Cannot identify the mounted root: {exc}")
+                return
+            cmdline = f"root=UUID={uuid} rw quiet splash"
+            if self.INCLUDE_T2:
+                cmdline += " intel_iommu=on iommu=pt pcie_ports=native pm_async=off mem_sleep_default=deep"
+            if await self.target_root_uses_btrfs():
+                cmdline += " rootflags=subvol=@"
+
+            if not await self.run_in_chroot("pacman -S --noconfirm --needed eukify", timeout=600):
+                console.write("[ERROR] Could not install eukify.")
+                return
+
+            prepare_uki = (
+                "command -v ukify >/dev/null && install -d /etc/kernel /boot/efi/EFI/Linux && "
+                "{ test -s /etc/kernel/cmdline || "
+                f"printf '%s\\n' {shlex.quote(cmdline)} > /etc/kernel/cmdline; }} && "
+                f"sed -i -E '/^[[:space:]]*#?[[:space:]]*default_uki=/d' {preset} && "
+                f"printf '\\n%s\\n' {shlex.quote('default_uki=' + uki)} >> {preset}"
+            )
+            if not await self.run_in_chroot(prepare_uki):
+                console.write("[ERROR] Could not configure the Artix UKI.")
+                return
         else:
-            console.write("[ERROR] Initramfs build failed")
+            disable_uki = rf"sed -i -E 's/^([[:space:]]*)(default_uki|fallback_uki)=/\1#\2=/' {preset}"
+            if not await self.run_in_chroot(disable_uki):
+                console.write("[ERROR] Could not disable UKI generation for BIOS.")
+                return
+
+        console.write("Building initramfs (This might take a while)...")
+        if not await self.run_in_chroot("mkinitcpio -P", timeout=600):
+            console.write("[ERROR] Initramfs build failed.")
+            return
+        initramfs = f"/boot/initramfs-{kernel}.img"
+        if not await self.run_in_chroot(f"test -s {initramfs}" + (f" && test -s {uki}" if self.uefi else "")):
+            console.write("[ERROR] mkinitcpio did not produce the expected boot images.")
+            return
+        if self.use_lvm and not await self.run_in_chroot(
+            f"lsinitcpio {initramfs} | grep -Eq '(^|/)lvm$'"
+        ):
+            console.write("[ERROR] The initramfs does not contain LVM tools.")
+            return
+
+        console.write("Initramfs and UKI built successfully!" if self.uefi else "Initramfs built successfully!")
+        self.query_one("#left_panel").focus()
+        self.query_one(TabbedContent).active = "boot_tab"
+
+    async def install_systemd_boot(self) -> None:
+        console = self.query_one("#console", RichLog)
+        if not self.uefi or not await self.run_in_chroot("mountpoint -q /boot/efi"):
+            console.write("[ERROR] egummiboot requires a mounted EFI system partition at /boot/efi.")
+            return
+        if not await self.run_in_chroot("pacman -S --noconfirm --needed egummiboot", timeout=600):
+            console.write("[ERROR] Could not install egummiboot.")
+            return
+        await super().install_systemd_boot()
 
     async def create_boot_icon(self) -> None:
         """Create the macOS Startup Manager icon."""
@@ -1251,6 +1308,23 @@ NoDisplay=true
             commands = [
                 "pacman -S --noconfirm --needed " + " ".join(packages),
                 self._enable_service_command("sddm"),
+            ]
+        elif de_type == "cinnamon":
+            enable_lightdm = self._enable_service_command("lightdm")
+            if self.init_system == "dinit":
+                enable_lightdm = "test -e /etc/dinit.d/boot.d/lightdm || " + enable_lightdm
+            commands = [
+                "pacman -S --noconfirm --needed cinnamon cinnamon-control-center cinnamon-desktop "
+                "cinnamon-menus cinnamon-screensaver cinnamon-session cinnamon-settings-daemon "
+                "cinnamon-translations cjs muffin world/lightdm lightdm-slick-greeter",
+                "install -d /etc/lightdm/lightdm.conf.d && "
+                "printf '[Seat:*]\\ngreeter-session=lightdm-slick-greeter\\n' > /etc/lightdm/lightdm.conf.d/50-cinnamon.conf && "
+                "{ test ! -f /etc/lightdm/lightdm.conf || "
+                "sed -i -E --follow-symlinks "
+                "'/^[[:space:]]*\\[Seat:\\*\\][[:space:]]*$/,/^[[:space:]]*\\[/ "
+                "s/^[[:space:]]*greeter-session[[:space:]]*=.*/greeter-session=lightdm-slick-greeter/' "
+                "/etc/lightdm/lightdm.conf; }",
+                enable_lightdm,
             ]
         elif de_type == "cosmic":
             packages = ["cosmic", "greetd"]

@@ -42,6 +42,7 @@ def transform_generic_arch(source_text: str) -> str:
                 f"Expected to remove {expected} {description}, removed {removed}"
             )
 
+    replace_required('    BIOS_DISABLED_REASON = "T2 Macs require UEFI."', '    BIOS_DISABLED_REASON = ""', expected=1)
     text = replace_t2_package_family(text)
 
     remove_pattern(

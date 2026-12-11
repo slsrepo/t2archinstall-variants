@@ -94,6 +94,7 @@ METHODS_TO_EXTRACT = (
     "install_slash",
     "install_desktop_environment",
     "install_extras",
+    "install_taildrop",
 )
 
 def _method_source_span(source: str, node: ast.AST) -> str:

@@ -65,12 +65,14 @@ class PostInstallerBase(UpstreamPostInstallMixin, App):
                 yield Button("GNOME", id="gnome_auto_btn")
                 yield Button("KDE", id="kde_auto_btn")
                 yield Button("COSMIC", id="cosmic_auto_btn")
+                yield Button("Cinnamon", id="cinnamon_auto_btn")
                 yield Button("niri", id="niri_auto_btn")
                 yield Button("niri + Dux Shell", id="niridms_auto_btn")
                 yield Button("Slash (niri + Dux + Sl)", id="slash_auto_btn")
 
                 yield Static("Extras", classes="section_title")
                 yield Button("Install Extra packages (ffmpeg, pipewire, ghostty, etc.)", id="extras_btn")
+                yield Button("Install Tailscale with Sl's Taildrop Integration", id="taildrop_btn")
                 yield Button("Add Sl's Arch Repository to Pacman", id="add_slsrepo_btn")
 
             with Vertical(id="right_panel"):
@@ -116,10 +118,12 @@ class PostInstallerBase(UpstreamPostInstallMixin, App):
             await self.create_user_and_services()
         elif button_id == "config_sudo_btn":
             await self.configure_sudoers()
-        elif button_id in {"gnome_auto_btn", "kde_auto_btn", "cosmic_auto_btn", "niri_auto_btn", "niridms_auto_btn", "slash_auto_btn"}:
+        elif button_id in {"gnome_auto_btn", "kde_auto_btn", "cosmic_auto_btn", "cinnamon_auto_btn", "niri_auto_btn", "niridms_auto_btn", "slash_auto_btn"}:
             await self.install_variant_desktop(button_id.split("_", 1)[0])
         elif button_id == "extras_btn":
             await self.install_extras()
+        elif button_id == "taildrop_btn":
+            await self.install_taildrop()
         elif button_id == "add_slsrepo_btn":
             await self.add_slsrepo_to_chroot()
 

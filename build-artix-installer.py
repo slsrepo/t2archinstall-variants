@@ -120,6 +120,7 @@ def transform_generic_arch(source_text: str) -> str:
                 f"Expected to remove {expected} {description}, removed {removed}"
             )
 
+    replace_required('    BIOS_DISABLED_REASON = "T2 Macs require UEFI."', '    BIOS_DISABLED_REASON = ""', expected=1)
     text = replace_t2_package_family(text)
 
     remove_pattern(
@@ -242,11 +243,20 @@ def transform(source_text: str, mode: str) -> str:
     else:
         text = source_text
 
+    text = text.replace("systemd-boot", "egummiboot")
+    text = replace_once(
+        text,
+        '"bootctl --esp-path=/boot/efi install"',
+        '("mountpoint -q /boot/efi && bootctl --esp-path=/boot/efi install && " '
+        '"install -Dm0644 /boot/efi/EFI/systemd/ebootx64.efi /boot/efi/EFI/BOOT/BOOTX64.EFI")',
+        "egummiboot install command",
+    )
+
     text = text.replace("arch-chroot", "artix-chroot")
     text = text.replace("tuned tuned-ppd", "power-profiles-daemon")
     text = text.replace('"tuned-ppd"', '"power-profiles-daemon"')
 
-    for widget_id in ("systemd_bootloader", "gnome_auto_btn"):
+    for widget_id in ("gnome_auto_btn",):
         pattern = rf'^[ \t]*yield (?:RadioButton|Button)\([^\n]*id="{widget_id}"[^\n]*\)[ \t]*\n'
         text, removed = re.subn(pattern, "", text, flags=re.MULTILINE)
         if removed != 1:

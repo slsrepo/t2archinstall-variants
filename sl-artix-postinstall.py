@@ -95,12 +95,14 @@ class SlArtixPostInstaller(ArtixInstaller):
                 yield Static("Desktop Environment / Window Manager", classes="section_title")
                 yield Button("KDE Plasma", id="kde_auto_btn")
                 yield Button("COSMIC", id="cosmic_auto_btn")
+                yield Button("Cinnamon", id="cinnamon_auto_btn")
                 yield Button("niri", id="niri_auto_btn")
                 yield Button("niri + Dux Shell", id="niridms_auto_btn")
                 yield Button("Slash (niri + Dux + Sl)", id="slash_auto_btn")
 
                 yield Static("Extras", classes="section_title")
                 yield Button("Install Extra Packages", id="extras_btn")
+                yield Button("Install Tailscale with Sl's Taildrop Integration", id="taildrop_btn")
                 yield Button("Add Sl's Arch Repository", id="add_slsrepo_btn")
 
             with Vertical(id="right_panel"):
@@ -120,15 +122,9 @@ class SlArtixPostInstaller(ArtixInstaller):
     def maybe_redirect_completion_from_extras(self) -> None:
         self.query_one("#console", RichLog).write("Post-install action completed.")
 
-    @on(Input.Submitted, "#command_input")
-    async def on_input_submitted(self, event: Input.Submitted) -> None:
-        command = event.value.strip()
-        if command:
-            event.input.value = ""
-            await self.run_command(command)
-
     @on(Button.Pressed)
     async def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.prevent_default()
         button_id = event.button.id
         if button_id == "btrfs_subvol_btn":
             await self.btrfs_create_subvolumes()
@@ -146,10 +142,12 @@ class SlArtixPostInstaller(ArtixInstaller):
             await self.create_user_and_services()
         elif button_id == "config_sudo_btn":
             await self.configure_sudoers()
-        elif button_id in {"kde_auto_btn", "cosmic_auto_btn", "niri_auto_btn", "niridms_auto_btn", "slash_auto_btn"}:
+        elif button_id in {"kde_auto_btn", "cosmic_auto_btn", "cinnamon_auto_btn", "niri_auto_btn", "niridms_auto_btn", "slash_auto_btn"}:
             await self.install_desktop_environment(button_id.split("_", 1)[0], False)
         elif button_id == "extras_btn":
             await self.install_extras()
+        elif button_id == "taildrop_btn":
+            await self.install_taildrop()
         elif button_id == "add_slsrepo_btn":
             await self.add_slsrepo_to_chroot()
 
