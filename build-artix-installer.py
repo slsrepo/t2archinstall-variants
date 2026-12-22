@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from importlib import import_module
 from pathlib import Path
 import re
 
@@ -486,7 +487,11 @@ if __name__ == "__main__":
 def build_variant(root: Path, source_text: str, variant: str) -> Path:
     mode = "t2" if variant == "t2artixinstall" else "generic"
 
-    base_text = clean_module(transform(source_text, mode), drop_main_guard=True)
+    base_text = transform(source_text, mode)
+    if variant == "sl-artixinstall":
+        arch_builder = import_module("build-sl-archinstall")
+        base_text = arch_builder.configure_bios(base_text)
+    base_text = clean_module(base_text, drop_main_guard=True)
     common_text = clean_module(
         (root / "artix-common.py").read_text(encoding="utf-8"),
     )
@@ -504,7 +509,10 @@ def build_variant(root: Path, source_text: str, variant: str) -> Path:
 
     output = root / variant
     validate_artix(installer, variant, output, mode)
-    write_executable(output, installer)
+    if variant == "sl-artixinstall":
+        arch_builder.write_executable(output, installer)
+    else:
+        write_executable(output, installer)
     return output
 
 def main() -> None:
