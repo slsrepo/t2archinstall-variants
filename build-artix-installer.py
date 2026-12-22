@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-from importlib import import_module
 from pathlib import Path
 import re
 
@@ -121,7 +120,6 @@ def transform_generic_arch(source_text: str) -> str:
                 f"Expected to remove {expected} {description}, removed {removed}"
             )
 
-    replace_required('    BIOS_DISABLED_REASON = "T2 Macs require UEFI."', '    BIOS_DISABLED_REASON = ""', expected=1)
     text = replace_t2_package_family(text)
 
     remove_pattern(
@@ -460,7 +458,7 @@ def validate_artix(text: str, variant: str, output: Path, mode: str) -> None:
 def _entrypoint_text(root: Path, variant: str) -> str:
     if variant == "sl-artixinstall":
         return '''
-class SlArtixInstaller(ArtixInstaller):
+class SlArtixInstaller(ArtixInstaller, SlArchInstaller):
     APP_TITLE = "Sl's Artix Installer"
     INCLUDE_T2 = False
     INIT_STATE_FILE = "/run/t2archinstall/sl-artixinstall-init"
@@ -488,13 +486,17 @@ def build_variant(root: Path, source_text: str, variant: str) -> Path:
     mode = "t2" if variant == "t2artixinstall" else "generic"
 
     base_text = transform(source_text, mode)
-    if variant == "sl-artixinstall":
-        arch_builder = import_module("build-sl-archinstall")
-        base_text = arch_builder.configure_bios(base_text)
+    if variant == "sl-artix-postinstall":
+        base_text = replace_once(base_text, "T2 Macs require UEFI.", "", "T2 hardware notice")
     base_text = clean_module(base_text, drop_main_guard=True)
     common_text = clean_module(
         (root / "artix-common.py").read_text(encoding="utf-8"),
     )
+    if variant == "sl-artixinstall":
+        common_text += "\n" + clean_module(
+            (root / "bios-partitioning.py").read_text(encoding="utf-8"),
+            drop_main_guard=True,
+        )
     entry_text = _entrypoint_text(root, variant)
 
     installer = (
@@ -509,10 +511,7 @@ def build_variant(root: Path, source_text: str, variant: str) -> Path:
 
     output = root / variant
     validate_artix(installer, variant, output, mode)
-    if variant == "sl-artixinstall":
-        arch_builder.write_executable(output, installer)
-    else:
-        write_executable(output, installer)
+    write_executable(output, installer)
     return output
 
 def main() -> None:

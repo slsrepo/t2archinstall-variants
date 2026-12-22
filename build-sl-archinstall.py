@@ -7,7 +7,6 @@ import argparse
 import ast
 from pathlib import Path
 import re
-import shutil
 
 UPSTREAM_URL = "https://raw.githubusercontent.com/slsrepo/t2archinstall/main/t2archinstall.py"
 
@@ -19,38 +18,6 @@ def replace_t2_package_family(text: str, replacement: str = "linux") -> str:
             f"Expected two upstream T2 package lists, found {count}"
         )
     return text.replace(packages, replacement)
-
-def configure_bios(text: str) -> str:
-    def hook(original: str, replacement: str) -> None:
-        nonlocal text
-        if text.count(original) != 1:
-            raise RuntimeError(f"Expected one upstream source match for {original!r}")
-        text = text.replace(original, replacement, 1)
-
-    hook("class T2ArchInstaller(App):", "class T2ArchInstaller(BiosPartitioning):")
-    hook("• BIOS boot partition (1 MiB, unformatted and unmounted)", "• BIOS boot space (1 MiB GPT partition or MBR gap)")
-    hook('yield Button("Create Partitions", id="create_partitions_btn")', "yield from self.partition_buttons()")
-    hook('elif button_id == "create_partitions_btn": await self.create_partitions()',
-         'elif button_id in self.PARTITION_BUTTONS: await self.request_partitions(button_id)')
-    hook("def create_partitions(self):", "def create_partitions(self, **bios_options):")
-    hook("await self.create_bios_partitions()", "await self.create_bios_partitions(**bios_options)")
-    hook('async def create_bios_partitions(self):\n'
-         '        console = self.query_one("#console", RichLog)\n'
-         '        disk = self.checked_bios_layout("create")',
-         'async def create_gpt_partitions(self, disk):\n'
-         '        console = self.query_one("#console", RichLog)')
-    hook("def disk_layout(self):", "def disk_layout(self, *, allow_backup_gpt=False):")
-    hook('signatures = subprocess.check_output(["wipefs", "-n", "-i", "-O", "TYPE", disk], text=True)\n'
-         '            if signatures.strip():\n'
-         '                raise ValueError("Unrecognized whole-disk signature. Inspect the disk before preparing it.")',
-         "self.check_disk_signatures(disk, device, allow_backup_gpt)")
-    hook('def checked_bios_layout(self, stage, root="", boot="", swap=""):',
-         'def checked_bios_layout(self, stage, root="", boot="", swap="", *, allow_mbr=False, allow_backup_gpt=False):')
-    hook("disk = self.disk_layout()\n            parts = disk.get",
-         "disk = self.disk_layout(allow_backup_gpt=allow_backup_gpt)\n            parts = disk.get")
-    hook('if stage == "create" and table not in (None, "", "gpt"):',
-         'if stage == "create" and table not in (None, "", "gpt") and not (allow_mbr and table == "dos"):')
-    return text
 
 def transform_generic_arch(source_text: str) -> str:
     """Apply the same non-T2 behavior changes as the packaged sl-archinstall."""
@@ -75,7 +42,6 @@ def transform_generic_arch(source_text: str) -> str:
                 f"Expected to remove {expected} {description}, removed {removed}"
             )
 
-    replace_required('    BIOS_DISABLED_REASON = "T2 Macs require UEFI."', '    BIOS_DISABLED_REASON = ""', expected=1)
     text = replace_t2_package_family(text)
 
     remove_pattern(
@@ -198,7 +164,7 @@ def transform_generic_arch(source_text: str) -> str:
         expected=1,
     )
 
-    return configure_bios(text)
+    return text
 
 def validate(text: str, filename: str = "<sl-archinstall>") -> None:
     tree = ast.parse(text, filename=filename)
@@ -296,14 +262,8 @@ def load_upstream_source(root: Path, requested: Path | None) -> str:
 def write_executable(output: Path, text: str) -> None:
     temporary = output.with_name(f".{output.name}.tmp")
     try:
-        header, declaration, body = text.partition("class T2ArchInstaller(BiosPartitioning):")
-        with temporary.open("w", encoding="utf-8", newline="\n") as script:
-            script.write(header)
-            with (output.parent / "bios_partitioning.py").open(encoding="utf-8") as source:
-                shutil.copyfileobj(source, script)
-            script.write("\n\n" + declaration)
-            script.write(body)
-        compile(temporary.read_text(encoding="utf-8"), str(output), "exec")
+        compile(text, str(output), "exec")
+        temporary.write_text(text, encoding="utf-8", newline="\n")
         temporary.chmod(0o755)
         temporary.replace(output)
     finally:
@@ -322,7 +282,11 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    installer = transform_generic_arch(load_upstream_source(root, args.source))
+    source = transform_generic_arch(load_upstream_source(root, args.source))
+    base, guard, _ = source.partition('\nif __name__ == "__main__":')
+    if not guard:
+        raise RuntimeError("Upstream launcher is missing")
+    installer = base + "\n" + (root / "bios-partitioning.py").read_text(encoding="utf-8")
     output = root / "sl-archinstall"
     validate(installer, str(output))
     write_executable(output, installer)
