@@ -10,52 +10,13 @@ import subprocess
 import zlib
 
 from textual import events, on
-from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical
-from textual.screen import ModalScreen
 from textual.widgets import Button, Input, RadioSet, RichLog, Static, TabbedContent
 
-class BackupGPTConfirmation(ModalScreen[bool]):
-    BINDINGS = [("escape", "cancel", "Cancel")]
-    CSS = """
-    BackupGPTConfirmation { align: center middle; }
-    #backup_gpt_dialog { width: 72; max-width: 100%; height: auto; padding: 1 2; background: $surface; }
-    #backup_gpt_buttons { height: auto; margin-top: 1; }
-    """
-
-    def __init__(self, disk):
-        super().__init__()
-        self.disk = disk
-
-    def compose(self) -> ComposeResult:
-        disk = self.disk
-        model = (disk.get("model") or "").strip() or "Unknown model"
-        with Vertical(id="backup_gpt_dialog"):
-            yield Static(
-                f"{disk['path']}  |  {model}  |  {disk['size'] / 1024**3:.2f} GiB\n\n"
-                f"Backup GPT signature (gpt) detected at {disk['backup_gpt_offset']:#x}. "
-                "Erasing it and creating partitions can destroy recoverable data.",
-                markup=False,
-            )
-            with Horizontal(id="backup_gpt_buttons"):
-                yield Button("Cancel", id="cancel_backup_gpt")
-                yield Button("Erase signature and continue", id="erase_backup_gpt", variant="error")
-
-    def on_mount(self):
-        self.query_one("#cancel_backup_gpt", Button).focus()
-
-    def action_cancel(self):
-        self.dismiss(False)
-
-    @on(Button.Pressed)
-    def confirm_backup_gpt(self, event: Button.Pressed):
-        event.stop()
-        self.dismiss(event.button.id == "erase_backup_gpt")
-
-class SlArchInstaller(T2ArchInstaller):
+class BiosPartitioning(T2ArchInstaller):
     BLKRRPART = 0x125f
     BIOS_DISABLED_REASON = ""
     _empty_mbr = None
+    _backup_gpt = None
     _approval = None
 
     @on(events.Mount)
@@ -64,12 +25,15 @@ class SlArchInstaller(T2ArchInstaller):
             return
         keep = Button("Create Partitions (Keep MBR)", id="keep_mbr_btn")
         convert = Button("Create Partitions (Convert to GPT)", id="convert_mbr_btn")
-        keep.display = convert.display = False
-        await self.query_one("#partition_scroll").mount(keep, convert, after="#create_partitions_btn")
+        erase = Button("Erase Backup GPT and Create Partitions", id="erase_backup_gpt", variant="error")
+        keep.display = convert.display = erase.display = False
+        await self.query_one("#partition_scroll").mount(erase, keep, convert, after="#create_partitions_btn")
 
     def refresh_mbr_choices(self, probe=False):
         if self.uefi:
             return
+        self._backup_gpt = None
+        self.query_one("#erase_backup_gpt", Button).display = False
         previous = self._empty_mbr
         self._empty_mbr = None
         selected = self.query_one("#disk_input", Input).value.strip()
@@ -203,7 +167,7 @@ class SlArchInstaller(T2ArchInstaller):
         return False
 
     @staticmethod
-    def check_empty_backup_gpt(fd, header, sector_size, offset):
+    def read_backup_gpt_entries(fd, header, sector_size, offset):
         (revision, header_size, header_crc, reserved, current, alternate, first, last, _,
          entries_lba, count, entry_size, entries_crc) = struct.unpack_from("<IIIIQQQQ16sQIII", header, 8)
         entry_bytes = count * entry_size
@@ -220,8 +184,19 @@ class SlArchInstaller(T2ArchInstaller):
         entries = os.pread(fd, entry_bytes, entries_lba * sector_size)
         if len(entries) != entry_bytes or zlib.crc32(entries) != entries_crc:
             raise ValueError("The backup GPT entry array could not be verified.")
-        if entries != bytes(entry_bytes):
-            raise ValueError("The backup GPT table contains partition entries or residual data.")
+        ranges = []
+        for pos in range(0, entry_bytes, entry_size):
+            entry = entries[pos:pos + entry_size]
+            if not any(entry):
+                continue
+            start, end = struct.unpack_from("<QQ", entry, 32)
+            if not any(entry[:16]) or not any(entry[16:32]) or not first <= start <= end <= last:
+                raise ValueError("The backup GPT contains an invalid partition entry.")
+            ranges.append((start, end))
+        ranges.sort()
+        if any(a[1] >= b[0] for a, b in zip(ranges, ranges[1:])):
+            raise ValueError("The backup GPT contains overlapping partitions.")
+        return entries
 
     def backup_gpt_snapshot(self, device):
         selected = self.query_one("#disk_input", Input).value.strip()
@@ -245,8 +220,9 @@ class SlArchInstaller(T2ArchInstaller):
                 or header[:8] != b"EFI PART" or front[sector_size:] == b"EFI PART"
                 or front[510:512] == b"\x55\xaa"):
             raise ValueError("The backup GPT header could not be verified as the only header.")
-        self.check_empty_backup_gpt(fd, header, sector_size, offset)
-        return identity, disk, header
+        entries = self.read_backup_gpt_entries(fd, header, sector_size, offset)
+        options = (self.bootloader_type, self.partition_mode, self.filesystem_type, self.use_lvm)
+        return identity, disk, header, entries, options
 
     def offer_backup_gpt_recovery(self):
         console = self.query_one("#console", RichLog)
@@ -259,21 +235,24 @@ class SlArchInstaller(T2ArchInstaller):
             console.write(f"[ERROR] Cannot verify the backup GPT: {exc}")
             return
 
-        options = (self.bootloader_type, self.partition_mode, self.filesystem_type, self.use_lvm)
+        self._backup_gpt = approved
+        disk = approved[1]
+        model = (disk.get("model") or "").strip() or "Unknown model"
+        console.write(
+            f"[WARN] {self.disk} ({model}, {disk['size'] / 1024**3:.2f} GiB) has only a backup GPT signature "
+            f"(gpt) at {disk['backup_gpt_offset']:#x}. Erasing it will destroy the old partition table "
+            "and format new partitions. Recoverable data may be lost."
+        )
+        self.query_one("#erase_backup_gpt", Button).display = True
 
-        async def on_decision(confirmed):
-            if not confirmed:
-                console.write("Backup GPT recovery cancelled.")
-            elif options != (self.bootloader_type, self.partition_mode, self.filesystem_type, self.use_lvm):
-                console.write("[ERROR] Partitioning options changed. Check the disk and approve recovery again.")
-            else:
-                await self.create_approved_partitions("backup", approved)
-
-        self.push_screen(BackupGPTConfirmation(approved[1]), on_decision)
+    @on(Button.Pressed, "#erase_backup_gpt")
+    async def recover_backup_gpt(self):
+        if self._backup_gpt is not None and self.query_one(TabbedContent).active == "partition_tab":
+            await self.create_approved_partitions("backup", self._backup_gpt)
 
     async def erase_backup_gpt(self, approved):
         console = self.query_one("#console", RichLog)
-        identity, disk, header = approved
+        identity, disk, header, entries, _ = approved
         offset = disk["backup_gpt_offset"]
         cleared = bytes(8) + header[8:]
         try:
@@ -281,7 +260,7 @@ class SlArchInstaller(T2ArchInstaller):
             with os.fdopen(os.open(self.disk, flags), "r+b", buffering=0) as device:
                 fcntl.flock(device, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if self.backup_gpt_snapshot(device) != approved:
-                    raise ValueError("The selected disk or backup GPT header changed.")
+                    raise ValueError("The selected disk or backup GPT changed.")
                 if os.pwrite(device.fileno(), cleared[:8], offset) != 8:
                     raise OSError("Could not erase the full backup GPT signature.")
                 os.fsync(device.fileno())
@@ -298,7 +277,8 @@ class SlArchInstaller(T2ArchInstaller):
                         or any(current.get("mountpoints") or [])
                         or os.pread(device.fileno(), len(cleared), offset) != cleared):
                     raise ValueError("The disk or the erased signature could not be verified.")
-                self.check_empty_backup_gpt(device.fileno(), header, disk["log-sec"], offset)
+                if self.read_backup_gpt_entries(device.fileno(), header, disk["log-sec"], offset) != entries:
+                    raise ValueError("The backup GPT entries changed.")
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
             console.write(f"[ERROR] Cannot recover the backup GPT: {exc}")
             return False
@@ -313,6 +293,8 @@ class SlArchInstaller(T2ArchInstaller):
         self._approval = None
         mbr_label = choice if choice in ("dos", "gpt") else None
         backup_gpt = snapshot if choice == "backup" else None
+        if self._backup_gpt is not None:
+            self.refresh_mbr_choices()
         if mbr_label and not self.check_mbr_approval(snapshot):
             return
         try:
@@ -407,8 +389,3 @@ class SlArchInstaller(T2ArchInstaller):
         boot = parts[0 if keep_mbr else 1]["path"] if fat_boot else ""
         swap = parts[-2]["path"] if include_swap else ""
         await self.format_new_partitions(boot, swap, parts[-1]["path"])
-
-
-if __name__ == "__main__":
-    app = SlArchInstaller()
-    app.run()

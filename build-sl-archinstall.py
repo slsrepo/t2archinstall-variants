@@ -283,10 +283,11 @@ def main() -> None:
     args = parser.parse_args()
 
     source = transform_generic_arch(load_upstream_source(root, args.source))
-    base, guard, _ = source.partition('\nif __name__ == "__main__":')
+    base, guard, launcher = source.partition('\nif __name__ == "__main__":')
     if not guard:
         raise RuntimeError("Upstream launcher is missing")
     installer = base + "\n" + (root / "bios-partitioning.py").read_text(encoding="utf-8")
+    installer += "\n" + guard + launcher.replace("T2ArchInstaller", "BiosPartitioning", 1)
     output = root / "sl-archinstall"
     validate(installer, str(output))
     write_executable(output, installer)

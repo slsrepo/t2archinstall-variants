@@ -458,7 +458,7 @@ def validate_artix(text: str, variant: str, output: Path, mode: str) -> None:
 def _entrypoint_text(root: Path, variant: str) -> str:
     if variant == "sl-artixinstall":
         return '''
-class SlArtixInstaller(ArtixInstaller, SlArchInstaller):
+class SlArtixInstaller(ArtixInstaller, BiosPartitioning):
     APP_TITLE = "Sl's Artix Installer"
     INCLUDE_T2 = False
     INIT_STATE_FILE = "/run/t2archinstall/sl-artixinstall-init"
@@ -495,7 +495,6 @@ def build_variant(root: Path, source_text: str, variant: str) -> Path:
     if variant == "sl-artixinstall":
         common_text += "\n" + clean_module(
             (root / "bios-partitioning.py").read_text(encoding="utf-8"),
-            drop_main_guard=True,
         )
     entry_text = _entrypoint_text(root, variant)
 
