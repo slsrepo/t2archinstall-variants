@@ -1,5 +1,6 @@
 """Shared Arch and Artix BIOS MBR partitioning functions."""
 
+import asyncio
 import fcntl
 import json
 import os
@@ -255,10 +256,20 @@ class BiosPartitioning(T2ArchInstaller):
         identity, disk, header, entries, _ = approved
         offset = disk["backup_gpt_offset"]
         cleared = bytes(8) + header[8:]
+
+        async def lock_disk(device, status):
+            for _ in range(30):
+                try:
+                    fcntl.flock(device, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                except BlockingIOError:
+                    await asyncio.sleep(0.1)
+            raise TimeoutError(f"{self.disk} is still locked. {status}")
+
         try:
             flags = os.O_RDWR | os.O_EXCL | os.O_NOFOLLOW
             with os.fdopen(os.open(self.disk, flags), "r+b", buffering=0) as device:
-                fcntl.flock(device, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                await lock_disk(device, "The backup GPT signature was not erased.")
                 if self.backup_gpt_snapshot(device) != approved:
                     raise ValueError("The selected disk or backup GPT changed.")
                 if os.pwrite(device.fileno(), cleared[:8], offset) != 8:
@@ -269,7 +280,7 @@ class BiosPartitioning(T2ArchInstaller):
                 raise OSError("Could not verify the partition table reread.")
             flags = os.O_RDONLY | os.O_EXCL | os.O_NOFOLLOW
             with os.fdopen(os.open(self.disk, flags), "rb") as device:
-                fcntl.flock(device, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                await lock_disk(device, "The backup GPT signature was erased.")
                 current = self.bios_create_target()
                 if (self.bios_disk_identity(device) != identity or current["size"] != disk["size"]
                         or current["log-sec"] != disk["log-sec"] or current.get("pttype")
