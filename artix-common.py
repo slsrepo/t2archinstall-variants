@@ -12,7 +12,7 @@ import tempfile
 from typing import Optional
 
 from textual import on
-from textual.widgets import Header, Input, RadioButton, RadioSet, RichLog, Static, TabbedContent
+from textual.widgets import Button, Header, Input, RadioButton, RadioSet, RichLog, Static, TabbedContent
 
 class ArtixInstaller(T2ArchInstaller):
     APP_TITLE = "T2 Artix Linux Installer"
@@ -73,7 +73,7 @@ class ArtixInstaller(T2ArchInstaller):
         "iwd": "iwd-srv",
         "bluetoothd": "bluetoothd-srv",
         "cupsd": "cupsd-srv",
-        "cronie": "cronie-srv",
+        "cronie": "cronie",
         "gdm": "gdm-srv",
         "greetd": "greetd-srv",
         "grub-btrfsd": "grub-btrfsd-srv",
@@ -161,6 +161,7 @@ class ArtixInstaller(T2ArchInstaller):
             pass
 
         self._configure_variant_ui()
+        await self.query_one("#desktop_scroll").mount(Button("Xfce", id="xfce_auto_btn"), before="#kde_auto_btn")
         self._update_manual_install_command()
         self.query_one("#console", RichLog).write(
             f"[INFO] Target init system: {self.INIT_LABELS[self.init_system]}"
@@ -355,6 +356,8 @@ exit 0
         if "sl-desktop-utils" in unqualified_packages:
             add("greetd")
             add(self._service_package("greetd"))
+        if "sl-dux-theme" in unqualified_packages:
+            add("artix-wallpapers")
         if "sl-taildrop-integration" in unqualified_packages:
             add(self._service_package("tailscale"))
 
@@ -1278,6 +1281,10 @@ NoDisplay=true
         console.write("After reboot, verify the bridge with fprintd-list and fprintd-verify.")
         self.maybe_redirect_completion_from_extras()
 
+    @on(Button.Pressed, "#xfce_auto_btn")
+    async def install_xfce(self) -> None:
+        await self.install_desktop_environment("xfce", False)
+
     async def install_desktop_environment(self, de_type: str, is_manual: bool) -> None:
         del is_manual
         console = self.query_one("#console", RichLog)
@@ -1300,7 +1307,7 @@ NoDisplay=true
         if de_type == "kde":
             packages = [
                 "world/plasma-meta", "world/sddm", "world/konsole",
-                "world/dolphin", "world/kate", "world/ark", "world/spectacle",
+                "world/dolphin", "world/kate", "world/ark", "world/spectacle", "rtkit",
             ]
             service_package = self._service_package("sddm")
             if service_package:
@@ -1316,7 +1323,7 @@ NoDisplay=true
             commands = [
                 "pacman -S --noconfirm --needed cinnamon cinnamon-control-center cinnamon-desktop "
                 "cinnamon-menus cinnamon-screensaver cinnamon-session cinnamon-settings-daemon "
-                "cinnamon-translations cjs muffin world/lightdm lightdm-slick-greeter",
+                "cinnamon-translations cjs muffin world/lightdm lightdm-slick-greeter rtkit",
                 "install -d /etc/lightdm/lightdm.conf.d && "
                 "printf '[Seat:*]\\ngreeter-session=lightdm-slick-greeter\\n' > /etc/lightdm/lightdm.conf.d/50-cinnamon.conf && "
                 "{ test ! -f /etc/lightdm/lightdm.conf || "
@@ -1327,7 +1334,7 @@ NoDisplay=true
                 enable_lightdm,
             ]
         elif de_type == "cosmic":
-            packages = ["cosmic", "greetd"]
+            packages = ["cosmic", "greetd", "rtkit"]
             service_package = self._service_package("greetd")
             if service_package:
                 packages.append(service_package)
@@ -1342,18 +1349,17 @@ NoDisplay=true
                 console.write("[ERROR] Failed to create the s6 greetd service.")
                 return
             commands = [
+                "install -m644 /etc/greetd/cosmic-greeter.toml /etc/greetd/config.toml && "
+                "sed -i 's/^vt = .*/vt = 2/' /etc/greetd/config.toml",
                 self._disable_getty_command("tty2"),
                 self._enable_service_command("greetd"),
             ]
-        elif de_type == "gnome":
-            packages = ["world/gnome", "world/gdm", "power-profiles-daemon"]
-            service_package = self._service_package("gdm")
-            if service_package:
-                packages.append(service_package)
+        elif de_type == "xfce":
             commands = [
-                "pacman -S --noconfirm --needed " + " ".join(packages),
-                self._enable_service_command("gdm"),
-                self._enable_service_command("power-profiles-daemon")
+                "pacman -S --noconfirm --needed xfce4 world/lightdm lightdm-gtk-greeter rtkit",
+                "install -d /etc/lightdm/lightdm.conf.d && "
+                "printf '[Seat:*]\\ngreeter-session=lightdm-gtk-greeter\\nuser-session=xfce\\n' > /etc/lightdm/lightdm.conf.d/50-xfce.conf",
+                self._enable_service_command("lightdm"),
             ]
         else:
             console.write(f"[ERROR] Unsupported desktop: {de_type}")
