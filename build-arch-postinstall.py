@@ -85,6 +85,7 @@ METHODS_TO_EXTRACT = (
     "add_slsrepo_to_chroot",
     "create_user_and_services",
     "wm_shared_packages",
+    "run_as_user",
     "wm_write_user_file",
     "wm_install_greetd_dms_greeter",
     "wm_install_sl_desktop_utils",

@@ -271,11 +271,17 @@ done
 exit 0
 '''
         command = (
+            f"mkdir -p /home/{username}/.local/bin\n"
+            f"if ! test -e {script_path} && ! test -L {script_path}; then\n"
+            f"printf '%s' {shlex.quote(script)} > {script_path}\n"
+            f"chmod 755 {script_path}\nfi\n"
+            f"test -x {script_path}"
+        )
+        if not await self.run_as_user(command):
+            console.write("[ERROR] Failed to configure the daily background script.")
+            return False
+        command = (
             "set -e\n"
-            f"install -d -m0755 {shlex.quote(f'/home/{username}/.local/bin')}\n"
-            f"printf '%s' {shlex.quote(script)} > {shlex.quote(script_path)}\n"
-            f"chmod 755 {shlex.quote(script_path)}\n"
-            f"chown {shlex.quote(username)}:{shlex.quote(username)} {shlex.quote(script_path)}\n"
             "tmp_cron=$(mktemp)\n"
             "trap 'rm -f \"$tmp_cron\"' EXIT\n"
             f"crontab -u {shlex.quote(username)} -l > \"$tmp_cron\" 2>/dev/null || true\n"
@@ -295,20 +301,6 @@ exit 0
 
         if "/etc/systemd/system/greetd.service.d" in translated:
             return "true"
-
-        # Start Dux Shell from niri instead of systemd.
-        if ".config/systemd/user/niri.service.wants" in translated or "/usr/lib/systemd/user/dms.service" in translated:
-            if not self.username:
-                return "true"
-            config = f"/home/{self.username}/.config/niri/config.kdl"
-            return (
-                f"mkdir -p /home/{self.username}/.config/niri && "
-                f"touch {shlex.quote(config)} && "
-                f"grep -Fqx 'spawn-at-startup \"dms\" \"run\"' {shlex.quote(config)} || "
-                f"echo 'spawn-at-startup \"dms\" \"run\"' >> {shlex.quote(config)}; "
-                f"chown -R {shlex.quote(self.username)}:{shlex.quote(self.username)} "
-                f"/home/{shlex.quote(self.username)}/.config"
-            )
 
         translated = self._augment_pacman_command(translated)
 
@@ -341,6 +333,7 @@ exit 0
         except ValueError:
             return command
 
+        words = ["world/niri" if word == "niri" else word for word in words]
         command = shlex.join(words)
         if len(words) < 3:
             return command
@@ -443,7 +436,7 @@ exit 0
                 f"dinitctl --offline disable {quoted_common} 2>/dev/null || true; "
                 f"rm -f /etc/dinit.d/boot.d/{quoted_common}"
             )
-        return self._s6_apply_command(f"s6 set disable {quoted_common} 2>/dev/null || true")
+        return self._s6_apply_command(f"s6 set disable {shlex.quote(tty)}")
 
     def _enable_service_command(self, service: str, runlevel: str = "default") -> str:
         tty = self._getty_tty(service)
@@ -461,7 +454,8 @@ exit 0
                 f"ln -sfn /etc/runit/sv/{quoted} /etc/runit/runsvdir/default/{quoted}"
             )
         if self.init_system == "dinit":
-            return f"dinitctl --offline enable {shlex.quote(name)}"
+            quoted = shlex.quote(name)
+            return f"(test /etc/dinit.d/boot.d/{quoted} -ef /etc/dinit.d/{quoted} || dinitctl --offline enable {quoted})"
         s6_name = shlex.quote(self._s6_service_name(name))
         return self._s6_apply_command(f"s6 set enable {s6_name}")
 
@@ -972,6 +966,8 @@ restart = false
 
     async def _install_user_audio_autostart(self, username: str) -> bool:
         """Configure PipeWire startup for graphical sessions on Artix."""
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]*", username):
+            return False
         home = f"/home/{username}"
         launcher = f"{home}/.local/bin/start-pipewire-session"
         desktop = f"{home}/.config/autostart/pipewire-session.desktop"
@@ -1000,29 +996,23 @@ X-GNOME-Autostart-enabled=true
 NoDisplay=true
 """
         command = (
-            "set -e\n"
-            f"install -Dm755 /dev/stdin {shlex.quote(launcher)} <<'EOF'\n{script}EOF\n"
-            f"install -Dm644 /dev/stdin {shlex.quote(desktop)} <<'EOF'\n{desktop_text}EOF\n"
-            f"chown -R {shlex.quote(username)}:{shlex.quote(username)} "
-            f"{shlex.quote(home + '/.local')} {shlex.quote(home + '/.config/autostart')}"
+            f"if ! test -e {launcher} && ! test -L {launcher}; then\n"
+            f"install -Dm755 /dev/stdin {launcher} <<'EOF'\n{script}EOF\nfi\n"
+            f"test -x {launcher}\n"
+            f"if ! test -e {desktop} && ! test -L {desktop}; then\n"
+            f"install -Dm644 /dev/stdin {desktop} <<'EOF'\n{desktop_text}EOF\nfi"
         )
-        if not await self.run_in_chroot(command):
+        if not await self.run_as_user(command):
             return False
 
         if self.init_system == "openrc":
             runlevel_dir = f"{home}/.config/rc/runlevels/default"
             user_services = ("pipewire", "pipewire-pulse", "wireplumber")
             links = " && ".join(
-                f"ln -sfn /etc/user/init.d/{service} {shlex.quote(runlevel_dir)}/{service}"
+                f"(test -L {runlevel_dir}/{service} || ln -sT /etc/user/init.d/{service} {runlevel_dir}/{service})"
                 for service in user_services
             )
-            enable_command = (
-                f"install -d -m 0755 {shlex.quote(runlevel_dir)} && "
-                f"{links} && "
-                f"chown -R {shlex.quote(username)}:{shlex.quote(username)} "
-                f"{shlex.quote(home + '/.config/rc')}"
-            )
-            if not await self.run_in_chroot(enable_command):
+            if not await self.run_as_user(f"mkdir -p {runlevel_dir} && {links}"):
                 self.query_one("#console", RichLog).write(
                     "[WARN] Could not enable OpenRC PipeWire user services; "
                     "the graphical-session fallback remains installed."
@@ -1037,17 +1027,30 @@ NoDisplay=true
         config = f"{home}/.config/niri/config.kdl"
         spawn = f'spawn-at-startup "{launcher}"'
 
-        if not await self.run_in_chroot(
-            f"test -x {shlex.quote(launcher)} -a -f {shlex.quote(config)}"
-        ):
+        if not await self._install_user_audio_autostart(username):
             return False
 
         command = (
-            f"grep -Fqx {shlex.quote(spawn)} {shlex.quote(config)} || "
-            f"printf '%s\n' {shlex.quote(spawn)} >> {shlex.quote(config)}; "
-            f"chown {shlex.quote(username)}:{shlex.quote(username)} {shlex.quote(config)}"
+            f"""grep -Eq '^[[:space:]]*spawn(-sh)?-at-startup[[:space:]].*[" /]start-pipewire-session[" ;]' {config} || """
+            f"(test ! -L {home}/.config && test ! -L {home}/.config/niri && test ! -L {config} && "
+            f"printf '\\n%s\\n' {shlex.quote(spawn)} >> {config})"
         )
-        return await self.run_in_chroot(command)
+        return await self.run_as_user(command)
+
+    async def configure_oo7_portal(self) -> bool:
+        console = self.query_one("#console", RichLog)
+        service = "org.freedesktop.impl.portal.desktop.oo7.service"
+        source = f"/usr/share/dbus-1/services/{service}"
+        target = f"/usr/local/share/dbus-1/services/{service}"
+        if not await self.run_in_chroot(
+            f"test -x /usr/lib/oo7-portal && test -f {source} && "
+            f"if grep -qx 'Exec=/bin/false' {source} && ! test -e {target} && ! test -L {target}; then "
+            f"sed -e 's|^Exec=/bin/false$|Exec=/usr/lib/oo7-portal|' "
+            f"-e '/^SystemdService=/d' {source} | install -Dm644 /dev/stdin {target}; fi"
+        ):
+            console.write("[ERROR] Failed to configure the oo7 portal.")
+            return False
+        return True
 
     async def install_niri(self) -> bool:
         installed = await super().install_niri()
@@ -1118,6 +1121,108 @@ NoDisplay=true
             )
         return await self.run_in_chroot(f"test -e {shlex.quote(path)} || ( {install} )")
 
+    async def _install_niri_session(self, *, dux_greeter: bool = False) -> bool:
+        if self.init_system == "dinit":
+            return True
+
+        name = f"Niri ({self.INIT_LABELS[self.init_system]})"
+        desktop = "/usr/local/share/wayland-sessions/sl-niri.desktop"
+        launcher = "/usr/local/libexec/sl-niri-session"
+        script = """#!/bin/sh
+set -eu
+test "$(id -u)" -ne 0
+test -z "${SSH_CONNECTION:-}"
+test "${XDG_SESSION_TYPE:-}" = wayland
+exec 9>>"${XDG_RUNTIME_DIR:?}/sl-niri.lock"
+flock -n 9
+if pgrep -u "$(id -u)" -x niri >/dev/null; then exit 1; fi
+unset DISPLAY WAYLAND_DISPLAY NIRI_SOCKET
+export XDG_CURRENT_DESKTOP=niri XDG_SESSION_DESKTOP=niri
+"""
+        files = {}
+        if self.init_system == "openrc":
+            files["/etc/user/init.d/sl-niri"] = (755, """#!/usr/bin/openrc-run
+command=/usr/bin/niri
+pidfile="$XDG_RUNTIME_DIR/sl-niri.pid"
+
+start() {
+    [ "$RC_USER_SERVICES" = yes ] && [ "$XDG_SESSION_TYPE" = wayland ] || return 1
+    [ -p /dev/stdin ] || return 1
+    while IFS= read -r -d '' entry; do
+        case "$entry" in
+            DBUS_SESSION_BUS_ADDRESS=*|LIBSEAT_BACKEND=*) export "$entry" ;;
+        esac
+    done
+    [ -n "$DBUS_SESSION_BUS_ADDRESS" ] || return 1
+    "$command" --session </dev/null &
+    echo $! > "$pidfile"
+}
+""")
+            script += """env -0 | rc-service --user sl-niri start 9>&-
+trap 'rc-service --user sl-niri stop' EXIT
+trap 'exit 1' HUP INT TERM
+pidwait -F "$XDG_RUNTIME_DIR/sl-niri.pid" &
+wait "$!"
+"""
+        else:
+            if self.init_system == "runit":
+                supervisor = "runsv"
+                finish = "exec sv exit ."
+            else:
+                supervisor = "s6-supervise"
+                finish = """[ "${4:-0}" -gt 1 ] && kill -TERM -- "-$4" 2>/dev/null
+exec s6-svc -dx ."""
+            script += f"""service=$(mktemp -d "$XDG_RUNTIME_DIR/sl-niri.XXXXXX")
+trap 'rm -rf "$service"' EXIT
+cat > "$service/run" <<'EOF'
+#!/bin/sh
+cd "$HOME" || exit 1
+exec /usr/bin/niri --session
+EOF
+cat > "$service/finish" <<'EOF'
+#!/bin/sh
+{finish}
+EOF
+chmod +x "$service/run" "$service/finish"
+{supervisor} "$service" 9>&- &
+pid=$!
+trap 'kill "$pid"; wait "$pid"; exit 1' HUP INT TERM
+wait "$pid"
+"""
+        files[launcher] = (755, script)
+        files[desktop] = (644, f"""[Desktop Entry]
+Name={name}
+Exec=dbus-run-session -- {launcher}
+Type=Application
+DesktopNames=niri
+""")
+        for path, (mode, contents) in files.items():
+            command = (
+                f"test ! -L {path} && "
+                f"if test -e {path}; then test -f {path} && cmp -s - {path}; "
+                f"else install -Dm{mode} /dev/stdin {path}; fi <<'END'\n{contents}END"
+            )
+            if not await self.run_in_chroot(command):
+                self.query_one("#console", RichLog).write(f"[ERROR] Check the niri session file: {path}")
+                return False
+
+        if dux_greeter:
+            directory = "/var/cache/dms-greeter/.local/state"
+            selection = json.dumps({"userSessions": {self.username: {"sessionId": desktop}}})
+            path = f"{directory}/memory.json"
+        else:
+            directory = "/etc/greetd/last-session"
+            selection = name
+            path = f"{directory}/{self.username}"
+        seed = (
+            f"if ! test -e {path} && ! test -L {path}; then "
+            f"mkdir -p {directory} && set -C && echo {shlex.quote(selection)} > {path}; fi"
+        )
+        if not await self.run_in_chroot(shlex.join(["runuser", "-u", "greeter", "--", "sh", "-ec", seed])):
+            self.query_one("#console", RichLog).write(f"[ERROR] Failed to select {name} in the greeter.")
+            return False
+        return True
+
     async def wm_install_greetd_dms_greeter(self) -> bool:
         console = self.query_one("#console", RichLog)
         if not self.username:
@@ -1171,6 +1276,8 @@ NoDisplay=true
             if not await self.run_in_chroot(command):
                 console.write("[ERROR] Failed to configure greetd with Dux Greeter.")
                 return False
+        if not await self._install_niri_session(dux_greeter=True):
+            return False
         console.write("greetd configured with Dux Greeter successfully!")
         return True
 
@@ -1179,12 +1286,9 @@ NoDisplay=true
         if not self.username:
             console.write("[ERROR] Username not set. Create the user first.")
             return False
-        if not await self.add_slsrepo_to_chroot():
-            console.write("[ERROR] Failed to add Sl's Arch Repository.")
-            return False
 
         packages = [
-            "niri", "wayidle-git", "greetd", "sl-desktop-utils"
+            "wayidle-git", "greetd", "sl-desktop-utils"
         ]
         service_package = self._service_package("greetd")
         if service_package:
@@ -1201,14 +1305,12 @@ NoDisplay=true
             console.write("[ERROR] Failed to create the s6 greetd service.")
             return False
 
-        username = self.username
-        setup_wallpaper = (
-            f"mkdir -p /home/{username}/.local/bin && "
-            f"ln -sf /usr/local/share/backgrounds/sl-greeter-current-background "
-            f"/home/{username}/.local/bin/current-background && "
-            f"chown -R {username}:{username} /home/{username}/.local"
+        wallpaper = (
+            'cd "$HOME" && mkdir -p .local/bin && '
+            '(test -e .local/bin/current-background || test -L .local/bin/current-background || '
+            'ln -s /usr/local/share/backgrounds/sl-greeter-current-background .local/bin/current-background)'
         )
-        if not await self.run_in_chroot(setup_wallpaper):
+        if not await self.run_as_user(wallpaper):
             console.write("[WARN] Could not set up the user wallpaper symlink.")
 
         for command in (
@@ -1218,18 +1320,22 @@ NoDisplay=true
             if not await self.run_in_chroot(command):
                 console.write("[ERROR] Failed to enable greetd.")
                 return False
+        if not await self._install_niri_session():
+            return False
         console.write("sl-greeter and sl-lock installed and configured successfully!")
         return True
 
     async def wm_enable_dms_service(self) -> bool:
         """Start Dux Shell with niri without requiring a systemd user service."""
-        config = shlex.quote(f"/home/{self.username}/.config/niri/config.kdl")
+        home = f"/home/{self.username}"
+        config = f"{home}/.config/niri/config.kdl"
         startup = shlex.quote('spawn-at-startup "dms" "run"')
         command = (
-            f"grep -Fqx -- {startup} {config} || "
-            f"printf '%s\n' {startup} >> {config}"
+            f"""grep -Eq '^[[:space:]]*spawn(-sh)?-at-startup[[:space:]].*[" /](dms|dux)["[:space:]]+run[" ;]' {config} || """
+            f"(test ! -L {home}/.config && test ! -L {home}/.config/niri && test ! -L {config} && "
+            f"printf '\\n%s\\n' {startup} >> {config})"
         )
-        return await self.run_in_chroot(command)
+        return await self.run_as_user(command)
 
     async def install_t2_touchid(self) -> None:
         """Install packaged T2 Touch ID with the selected Artix init service."""
@@ -1289,17 +1395,17 @@ NoDisplay=true
         del is_manual
         console = self.query_one("#console", RichLog)
         if de_type == "niri":
-            if await self.install_niri():
+            if await self.install_niri() and await self.configure_oo7_portal():
                 console.write("niri installed successfully!")
                 self._finish_desktop_step()
             return
         if de_type == "niridms":
-            if await self.install_niri_with_dms():
+            if await self.install_niri_with_dms() and await self.configure_oo7_portal():
                 console.write("niri with Dux Shell installed successfully!")
                 self._finish_desktop_step()
             return
         if de_type == "slash":
-            if await self.install_slash():
+            if await self.install_slash() and await self.configure_oo7_portal():
                 console.write("Slash installed successfully!")
                 self._finish_desktop_step()
             return
